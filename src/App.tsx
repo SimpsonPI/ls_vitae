@@ -37,9 +37,10 @@ import {
   type TrackedApplication,
 } from './utils/applicationTracker';
 import { SentApplicationsTab } from './components/SentApplicationsTab';
+import { RecommendedJobsTab } from './components/RecommendedJobsTab';
 import { extractTextFromResumeFile } from './utils/resumeFileReader';
 
-type TabType = 'job' | 'resume' | 'applied' | 'result' | 'settings';
+type TabType = 'job' | 'resume' | 'recommended' | 'applied' | 'result' | 'settings';
 
 function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
@@ -141,9 +142,33 @@ export default function App() {
       const extracted = await extractJobFromActiveTab();
       setJob(extracted);
       setJobUrlInput(extracted.url || '');
+      setLoadingJob(false);
+
+      if (apiKey.trim() && masterResume.trim()) {
+        setLoadingCompat(true);
+        try {
+          const report = await evaluateJobCompatibility(
+            apiKey,
+            masterResume,
+            extracted.title,
+            extracted.company,
+            extracted.description,
+            jobPreferences
+          );
+          setCompatibility(report);
+        } catch (compatErr: unknown) {
+          setError(
+            getErrorMessage(
+              compatErr,
+              'Vaga capturada, mas houve erro ao analisar a compatibilidade.'
+            )
+          );
+        } finally {
+          setLoadingCompat(false);
+        }
+      }
     } catch (err: unknown) {
       setError(getErrorMessage(err, 'Erro ao capturar vaga.'));
-    } finally {
       setLoadingJob(false);
     }
   };
@@ -292,11 +317,12 @@ export default function App() {
       </header>
 
       {/* Navegação por Abas */}
-      <nav style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', backgroundColor: '#fff', borderBottom: '1px solid #e2e8f0' }}>
+      <nav style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', backgroundColor: '#fff', borderBottom: '1px solid #e2e8f0' }}>
         {[
           { id: 'job', label: 'Vaga', icon: Briefcase },
           { id: 'resume', label: 'Perfil', icon: FileText },
           { id: 'applied', label: 'Enviadas', icon: Send },
+          { id: 'recommended', label: 'Recomendadas', icon: Compass },
           { id: 'result', label: 'Super CV', icon: Sparkles },
           { id: 'settings', label: 'Config', icon: Settings },
         ].map((tab) => {
@@ -353,7 +379,7 @@ export default function App() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             <button
               onClick={handleCaptureJob}
-              disabled={loadingJob}
+              disabled={loadingJob || loadingCompat}
               style={{
                 width: '100%',
                 padding: '11px',
@@ -366,7 +392,7 @@ export default function App() {
                 cursor: 'pointer',
               }}
             >
-              {loadingJob ? 'Extraindo dados...' : '1. Capturar Vaga da Aba Atual'}
+              {loadingJob ? 'Extraindo dados...' : loadingCompat ? 'Analisando compatibilidade...' : '1. Capturar Vaga da Aba Atual'}
             </button>
 
             <div style={{ backgroundColor: '#fff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '9px 10px' }}>
@@ -390,7 +416,7 @@ export default function App() {
                 />
                 <button
                   onClick={handleFetchJobByUrl}
-                  disabled={loadingJob}
+                  disabled={loadingJob || loadingCompat}
                   style={{
                     padding: '7px 11px',
                     backgroundColor: '#0f172a',
@@ -752,6 +778,14 @@ export default function App() {
             onApplicationsChange={setApplications}
           />
         )}
+        {/* ABA 3B: VAGAS RECOMENDADAS (E-MAIL) */}
+        {activeTab === 'recommended' && (
+          <RecommendedJobsTab
+            apiKey={apiKey}
+            masterResume={masterResume}
+            jobPreferences={jobPreferences}
+          />
+        )}
 
         {/* ABA 4: SUPER CV */}
         {activeTab === 'result' && (
@@ -1094,6 +1128,8 @@ export default function App() {
     </div>
   );
 }
+
+
 
 
 

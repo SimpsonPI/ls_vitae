@@ -32,7 +32,7 @@ function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 15000
   });
 }
 
-function getGmailAuthToken(): Promise<string> {
+export function getGmailAuthToken(): Promise<string> {
   return new Promise((resolve, reject) => {
     if (typeof chrome === 'undefined' || !chrome.identity?.getAuthToken) {
       reject(new Error('Autenticação Google disponível apenas dentro da extensão no Chrome.'));
@@ -312,4 +312,184 @@ export async function checkGmailForCompanyResponse(
     date: latest.event.date,
     snippet: latest.event.snippet,
   };
+}
+export interface EmailJobOpportunity {
+  id: string;
+  title: string;
+  company: string;
+  source: string;
+  snippet: string;
+  date: string;
+  applyUrl: string;
+}
+
+function decodeBase64Url(data: string): string {
+  try {
+    const normalized = data.replace(/-/g, '+').replace(/_/g, '/');
+    const binary = atob(normalized);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return new TextDecoder('utf-8').decode(bytes);
+  } catch {
+    return '';
+  }
+}
+
+function extractBodyText(payload: any): string {
+  if (!payload) return '';
+  if (payload.body?.data) {
+    return decodeBase64Url(payload.body.data);
+  }
+  if (Array.isArray(payload.parts)) {
+    const htmlPart = payload.parts.find((p: any) => p.mimeType === 'text/html');
+    const textPart = payload.parts.find((p: any) => p.mimeType === 'text/plain');
+    if (htmlPart?.body?.data) return decodeBase64Url(htmlPart.body.data);
+    if (textPart?.body?.data) return decodeBase64Url(textPart.body.data);
+    for (const part of payload.parts) {
+      const nested = extractBodyText(part);
+      if (nested) return nested;
+    }
+  }
+  return '';
+}
+
+function extractBestApplyUrl(body: string, fallbackMessageId: string): string {
+  const urlRegex = /https?:\/\/[^\s"'<>)\]]+/gi;
+  const matches = body.match(urlRegex) || [];
+
+  const ignored = [
+    'unsubscribe',
+    'descadastrar',
+    'optout',
+    'privacy',
+    'privacidade',
+    'help',
+    'ajuda',
+    'terms',
+    'termos',
+    'settings',
+    'configuracoes',
+    'logo',
+    'tracking',
+    'pixel',
+    '.png',
+    '.jpg',
+    '.svg',
+    'fonts.googleapis',
+  ];
+
+  const preferred = [
+    'linkedin.com/jobs/view',
+    'linkedin.com/comm/jobs/view',
+    'gupy.io',
+    'indeed.com/viewjob',
+    'glassdoor.com',
+    'catho.com.br/vagas',
+    'infojobs.com.br/vaga',
+    'vagas.com.br/vagas',
+    'solides.com.br',
+    'trampos.co',
+    'inhire.app',
+    'lever.co',
+    'greenhouse.io',
+  ];
+
+  const cleanMatches = matches
+    .map((u) => u.replace(/[.,;]+$/, ''))
+    .filter((u) => {
+      const lower = u.toLowerCase();
+      return !ignored.some((bad) => lower.includes(bad));
+    });
+
+  for (const pref of preferred) {
+    const found = cleanMatches.find((u) => u.toLowerCase().includes(pref));
+    if (found) return found;
+  }
+
+  return cleanMatches[0] || `https://mail.google.com/mail/u/0/#inbox/${fallbackMessageId}`;
+}
+
+function guessSourceFromSender(from: string): string {
+  const f = from.toLowerCase();
+  if (f.includes('linkedin')) return 'LinkedIn';
+  if (f.includes('gupy')) return 'Gupy';
+  if (f.includes('indeed')) return 'Indeed';
+  if (f.includes('glassdoor')) return 'Glassdoor';
+  if (f.includes('catho')) return 'Catho';
+  if (f.includes('infojobs')) return 'InfoJobs';
+  if (f.includes('vagas.com')) return 'Vagas.com';
+  return 'E-mail';
+}
+
+function cleanSubjectToTitle(subject: string): string {
+  return subject
+    .replace(/^(re:|fwd:|enc:|alerta de vaga[s]?:|nova[s]? vaga[s]?:)\s*/i, '')
+    .trim();
+}
+
+export async function fetchJobAlertsFromGmail(
+  accessToken: string,
+  maxResults = 12
+): Promise<EmailJobOpportunity[]> {
+  if (!accessToken.trim()) {
+    throw new Error('Informe o token de acesso do Gmail para buscar os alertas de vagas.');
+  }
+
+  const query = encodeURIComponent(
+    '(vaga OR vagas OR oportunidade OR job OR "job alert" OR "alerta de vagas" OR recrutamento OR seleção OR entrevista) newer_than:30d'
+  );
+
+  const listRes = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${query}&maxResults=${maxResults}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  if (!listRes.ok) {
+    throw new Error(`Erro ao consultar Gmail (${listRes.status}). Verifique se o token OAuth ainda é válido.`);
+  }
+
+  const listData = await listRes.json();
+  const messages: Array<{ id: string }> = listData.messages || [];
+
+  const opportunities: EmailJobOpportunity[] = [];
+
+  for (const msg of messages) {
+    const detailRes = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=full`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+
+    if (!detailRes.ok) continue;
+    const msgData = await detailRes.json();
+
+    const headers: Array<{ name: string; value: string }> = msgData?.payload?.headers || [];
+    const getHeader = (name: string) =>
+      headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
+
+    const subject = getHeader('Subject') || 'Oportunidade encontrada';
+    const from = getHeader('From') || '';
+    const rawDate = getHeader('Date') || '';
+    const snippet = (msgData?.snippet || '').trim();
+    const body = extractBodyText(msgData?.payload) || snippet;
+
+    const applyUrl = extractBestApplyUrl(body, msg.id);
+    const source = guessSourceFromSender(from);
+    const companyMatch = from.match(/^([^<]+)</);
+    const company = companyMatch ? companyMatch[1].replace(/"/g, '').trim() : source;
+
+    opportunities.push({
+      id: msg.id,
+      title: cleanSubjectToTitle(subject),
+      company,
+      source,
+      snippet,
+      date: formatShortDate(rawDate),
+      applyUrl,
+    });
+  }
+
+  return opportunities;
 }
