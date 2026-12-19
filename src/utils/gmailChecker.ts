@@ -1,4 +1,4 @@
-export interface ProcessTimelineEvent {
+﻿export interface ProcessTimelineEvent {
   date: string;
   stage:
     | 'Inscrição confirmada'
@@ -353,6 +353,7 @@ function extractBodyText(payload: any): string {
 }
 
 function extractBestApplyUrl(body: string, fallbackMessageId: string): string {
+  const emailUrl = `https://mail.google.com/mail/u/0/#inbox/${fallbackMessageId}`;
   const urlRegex = /https?:\/\/[^\s"'<>)\]]+/gi;
   const matches = body.match(urlRegex) || [];
 
@@ -369,22 +370,41 @@ function extractBestApplyUrl(body: string, fallbackMessageId: string): string {
     'settings',
     'configuracoes',
     'logo',
-    'tracking',
     'pixel',
+    'fonts.googleapis',
+    'fonts.gstatic',
+    'static.',
+    'cdn.',
+    '.woff2',
+    '.woff',
+    '.ttf',
+    '.otf',
+    '.eot',
+    '.css',
+    '.js',
     '.png',
     '.jpg',
+    '.jpeg',
+    '.gif',
+    '.webp',
     '.svg',
-    'fonts.googleapis',
+    '.ico',
+    '/jobs/search',
+    '/jobs/collections',
   ];
 
   const preferred = [
     'linkedin.com/jobs/view',
     'linkedin.com/comm/jobs/view',
-    'gupy.io',
+    'gupy.io/job',
+    '.gupy.io/jobs',
     'indeed.com/viewjob',
+    'indeed.com/rc/clk',
     'glassdoor.com',
-    'catho.com.br/vagas',
+    'glassdoor.com.br',
     'infojobs.com.br/vaga',
+    'infojobs.com.br',
+    'catho.com.br/vagas',
     'vagas.com.br/vagas',
     'solides.com.br',
     'trampos.co',
@@ -405,7 +425,7 @@ function extractBestApplyUrl(body: string, fallbackMessageId: string): string {
     if (found) return found;
   }
 
-  return cleanMatches[0] || `https://mail.google.com/mail/u/0/#inbox/${fallbackMessageId}`;
+  return emailUrl;
 }
 
 function guessSourceFromSender(from: string): string {
@@ -434,12 +454,18 @@ export async function fetchJobAlertsFromGmail(
     throw new Error('Informe o token de acesso do Gmail para buscar os alertas de vagas.');
   }
 
-  const query = encodeURIComponent(
-    '(vaga OR vagas OR oportunidade OR job OR "job alert" OR "alerta de vagas" OR recrutamento OR seleção OR entrevista) newer_than:30d'
-  );
+  const query = [
+    'newer_than:1d',
+    '(vaga OR vagas OR oportunidade OR candidatura OR emprego OR "job alert" OR "nova vaga" OR "matching jobs")',
+    '-from:notifications@github.com',
+    '-from:noreply-apps-scripts-notifications@google.com',
+    '-subject:("Run failed" OR "workflow run" OR "failed to finish" OR "Summary of failures")',
+  ].join(' ');
+
+  console.log('[LS VITAE] Query enviada ao Gmail:', query);
 
   const listRes = await fetch(
-    `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${query}&maxResults=${maxResults}`,
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
     {
       headers: { Authorization: `Bearer ${accessToken}` },
     }
@@ -450,6 +476,11 @@ export async function fetchJobAlertsFromGmail(
   }
 
   const listData = await listRes.json();
+  console.log(
+    '[LS VITAE] Total de mensagens retornadas pela API:',
+    listData.messages?.length ?? 0,
+    listData
+  );
   const messages: Array<{ id: string }> = listData.messages || [];
 
   const opportunities: EmailJobOpportunity[] = [];
@@ -462,7 +493,13 @@ export async function fetchJobAlertsFromGmail(
       }
     );
 
-    if (!detailRes.ok) continue;
+    if (!detailRes.ok) {
+      const motivoDescarte = `Falha ao carregar detalhes (${detailRes.status})`;
+      console.log(
+        `[LS VITAE] ${motivoDescarte} | FROM:  | SUBJECT:  | URL: (nenhuma)`
+      );
+      continue;
+    }
     const msgData = await detailRes.json();
 
     const headers: Array<{ name: string; value: string }> = msgData?.payload?.headers || [];
@@ -470,12 +507,30 @@ export async function fetchJobAlertsFromGmail(
       headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
 
     const subject = getHeader('Subject') || 'Oportunidade encontrada';
+    const lowerSubject = subject.toLowerCase();
+    const isGroupDigest =
+      /\be\s+\d+\s+outras?\s+vagas?\b/i.test(subject) ||
+      /\+\s*\d+\s+novas?\s+vagas?\b/i.test(subject) ||
+      lowerSubject.startsWith('novas vagas:') ||
+      lowerSubject.includes('ainda tem vagas disponíveis');
+
+    if (isGroupDigest) {
+      console.log(`[LS VITAE] Ignorado (grupo de vagas) | SUBJECT: ${subject}`);
+      continue;
+    }
+
     const from = getHeader('From') || '';
     const rawDate = getHeader('Date') || '';
     const snippet = (msgData?.snippet || '').trim();
     const body = extractBodyText(msgData?.payload) || snippet;
 
-    const applyUrl = extractBestApplyUrl(body, msg.id);
+    const extractedUrl = extractBestApplyUrl(body, msg.id);
+    const emailUrl = `https://mail.google.com/mail/u/0/#inbox/${msg.id}`;
+    const motivoDescarte = extractedUrl === emailUrl ? 'Sem link de vaga; usando e-mail' : 'OK';
+    console.log(
+      `[LS VITAE] ${motivoDescarte} | FROM: ${from} | SUBJECT: ${subject} | URL: ${extractedUrl || '(nenhuma)'}`
+    );
+
     const source = guessSourceFromSender(from);
     const companyMatch = from.match(/^([^<]+)</);
     const company = companyMatch ? companyMatch[1].replace(/"/g, '').trim() : source;
@@ -487,9 +542,10 @@ export async function fetchJobAlertsFromGmail(
       source,
       snippet,
       date: formatShortDate(rawDate),
-      applyUrl,
+      applyUrl: extractedUrl,
     });
   }
 
   return opportunities;
 }
+

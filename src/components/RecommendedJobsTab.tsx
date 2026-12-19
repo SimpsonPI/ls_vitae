@@ -64,7 +64,7 @@ export const RecommendedJobsTab: React.FC<RecommendedJobsTabProps> = ({
               <Mail size={15} color="#0284c7" /> Vagas encontradas no Gmail
             </strong>
             <div style={{ marginTop: '4px', fontSize: '11px', color: '#64748b' }}>
-              Busca alertas dos últimos 30 dias.
+              Busca alertas de vagas individuais das últimas 24 horas.
             </div>
           </div>
           <button
