@@ -1,53 +1,33 @@
-﻿export interface ProcessTimelineEvent {
+﻿export interface RecommendedJob {
+  id: string;
+  title: string;
+  company: string;
+  source: string;
   date: string;
-  stage:
-    | 'Inscrição confirmada'
-    | 'Em análise / Triagem'
-    | 'Entrevista / Teste'
-    | 'Proposta / Aprovação'
-    | 'Processo encerrado'
-    | 'Atualização da empresa';
-  subject: string;
-  from: string;
   snippet: string;
+  url: string;
+  emailUrl: string;
+  matchScore: number; // 0 a 100
+  matchedKeywords: string[];
+  isRemote: boolean;
 }
 
-export interface GmailMatchResult {
-  found: boolean;
-  currentStage?: ProcessTimelineEvent['stage'];
-  suggestedStatus?: 'Aguardando retorno' | 'Em processo' | 'Entrevista' | 'Finalizado';
-  events?: ProcessTimelineEvent[];
-  subject?: string;
-  from?: string;
-  date?: string;
-  snippet?: string;
-}
-
-function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 15000): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  return fetch(url, { ...init, signal: controller.signal }).finally(() => {
-    clearTimeout(timer);
-  });
-}
-
-export function getGmailAuthToken(): Promise<string> {
+export function getGmailAuthToken(interactive = false): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (typeof chrome === 'undefined' || !chrome.identity?.getAuthToken) {
-      reject(new Error('Autenticação Google disponível apenas dentro da extensão no Chrome.'));
+    if (typeof chrome === 'undefined' || !chrome.identity) {
+      reject(new Error('A autenticação do Gmail só está disponível na extensão do Chrome.'));
       return;
     }
 
-    chrome.identity.getAuthToken({ interactive: true }, (token) => {
-      const lastErr = chrome.runtime.lastError?.message;
-      if (lastErr) {
-        reject(new Error(`Erro na autenticação Google: ${lastErr}`));
+    chrome.identity.getAuthToken({ interactive }, (token) => {
+      const error = chrome.runtime.lastError;
+      if (error) {
+        reject(new Error(error.message || 'Não foi possível autenticar no Gmail.'));
         return;
       }
 
       if (!token) {
-        reject(new Error('A autenticação foi cancelada ou não retornou token de acesso.'));
+        reject(new Error('A autenticação do Gmail não retornou um token.'));
         return;
       }
 
@@ -56,274 +36,24 @@ export function getGmailAuthToken(): Promise<string> {
   });
 }
 
-function isGenericJobAlert(subject: string, from: string, snippet: string): boolean {
-  const text = `${subject} ${from} ${snippet}`.toLowerCase();
-  const blockedPatterns = [
-    'candidate-se agora',
-    'vagas recomendadas',
-    'alerta de vagas',
-    'novas vagas para',
-    'vagas que combinam com',
-    'vagas para você',
-    'vagas para voce',
-    'uma ótima opção para você',
-    'uma otima opcao para voce',
-    'confira as vagas mais recentes',
-    'dicas de entrevista',
-    'está contratando em',
-    'new jobs for you',
-    'job alert',
-    'jobs you might like',
-    'jobalerts-noreply@linkedin.com',
-  ];
-  return blockedPatterns.some((pattern) => text.includes(pattern));
+interface GmailHeader {
+  name: string;
+  value: string;
 }
 
-function classifyEmailStage(
-  subject: string,
-  snippet: string
-): {
-  stage: ProcessTimelineEvent['stage'];
-  suggestedStatus: 'Aguardando retorno' | 'Em processo' | 'Entrevista' | 'Finalizado';
-} {
-  const text = `${subject} ${snippet}`.toLowerCase();
-
-  if (
-    text.includes('não avanç') ||
-    text.includes('nao avanc') ||
-    text.includes('agradecemos sua participação') ||
-    text.includes('agradecemos o seu interesse') ||
-    text.includes('outro perfil') ||
-    text.includes('outros candidatos') ||
-    text.includes('vaga foi encerrada') ||
-    text.includes('processo encerrado') ||
-    text.includes('não foi selecionado') ||
-    text.includes('nao foi selecionado') ||
-    text.includes('unfortunately') ||
-    text.includes('not moving forward')
-  ) {
-    return { stage: 'Processo encerrado', suggestedStatus: 'Finalizado' };
-  }
-
-  if (
-    text.includes('parabéns') ||
-    text.includes('parabens') ||
-    text.includes('aprovado') ||
-    text.includes('proposta') ||
-    text.includes('oferta') ||
-    text.includes('boas-vindas') ||
-    text.includes('documentação para admissão')
-  ) {
-    return { stage: 'Proposta / Aprovação', suggestedStatus: 'Finalizado' };
-  }
-
-  if (
-    text.includes('entrevista') ||
-    text.includes('bate-papo') ||
-    text.includes('conversa com') ||
-    text.includes('agendar') ||
-    text.includes('agendamento') ||
-    text.includes('dinâmica') ||
-    text.includes('teste técnico') ||
-    text.includes('teste prático') ||
-    text.includes('case') ||
-    text.includes('interview')
-  ) {
-    return { stage: 'Entrevista / Teste', suggestedStatus: 'Entrevista' };
-  }
-
-  if (
-    text.includes('avançou') ||
-    text.includes('avancou') ||
-    text.includes('próxima etapa') ||
-    text.includes('proxima etapa') ||
-    text.includes('em análise') ||
-    text.includes('em analise') ||
-    text.includes('visualizou sua candidatura') ||
-    text.includes('gostamos do seu perfil')
-  ) {
-    return { stage: 'Em análise / Triagem', suggestedStatus: 'Em processo' };
-  }
-
-  if (
-    text.includes('recebemos sua candidatura') ||
-    text.includes('inscrição confirmada') ||
-    text.includes('inscricao confirmada') ||
-    text.includes('candidatura enviada') ||
-    text.includes('candidatura recebida') ||
-    text.includes('obrigado por se candidatar') ||
-    text.includes('sua candidatura') ||
-    text.includes('application received') ||
-    text.includes('thank you for applying')
-  ) {
-    return { stage: 'Inscrição confirmada', suggestedStatus: 'Aguardando retorno' };
-  }
-
-  return { stage: 'Atualização da empresa', suggestedStatus: 'Em processo' };
+interface GmailMessagePart {
+  mimeType?: string;
+  body?: { data?: string };
+  parts?: GmailMessagePart[];
 }
 
-function formatShortDate(rawDate: string): string {
-  if (!rawDate) return '';
-  const parsed = new Date(rawDate);
-  if (Number.isNaN(parsed.getTime())) return rawDate;
-  return parsed.toLocaleDateString('pt-BR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: '2-digit',
-  });
+function getHeader(headers: GmailHeader[] | undefined, name: string): string {
+  if (!headers) return '';
+  return headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
 }
 
-export async function checkGmailForCompanyResponse(
-  company: string,
-  jobTitle: string
-): Promise<GmailMatchResult> {
-  const token = await getGmailAuthToken();
-
-  const cleanCompany = company.replace(/["()]/g, '').trim();
-  const cleanTitle = jobTitle.split('-')[0].replace(/["()]/g, '').trim();
-
-  const hasValidCompany =
-    Boolean(cleanCompany) &&
-    !cleanCompany.toLowerCase().includes('não identificada') &&
-    !cleanCompany.toLowerCase().includes('não informada');
-
-  const hasValidTitle =
-    Boolean(cleanTitle) && !cleanTitle.toLowerCase().includes('não identificado');
-
-  const excludeAlerts =
-    '-"candidate-se agora" -"vagas recomendadas" -"alerta de vagas" -"vagas para você" -"uma ótima opção para você" -"está contratando em" -"new jobs" -"job alert"';
-
-  const lowerCompany = cleanCompany.toLowerCase();
-  const isAtento = lowerCompany.includes('atento');
-
-  let searchQuery = '';
-  if (isAtento) {
-    searchQuery = `("Atento" OR "@atento.com" OR "atento.com.br") ${excludeAlerts}`;
-  } else if (hasValidCompany) {
-    searchQuery = `"${cleanCompany}" ${excludeAlerts}`;
-  } else if (hasValidTitle) {
-    searchQuery = `"${cleanTitle}" (candidatura OR inscrição OR inscricao OR "processo seletivo" OR entrevista OR etapa OR retorno OR feedback) ${excludeAlerts}`;
-  } else {
-    searchQuery = `(candidatura OR "processo seletivo" OR "recebemos sua candidatura" OR "próxima etapa") ${excludeAlerts}`;
-  }
-
-  const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=25&q=${encodeURIComponent(
-    searchQuery
-  )}`;
-
-  const listRes = await fetchWithTimeout(listUrl, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-
-  if (listRes.status === 401 && chrome?.identity?.removeCachedAuthToken) {
-    await new Promise<void>((resolve) => {
-      chrome.identity.removeCachedAuthToken({ token }, () => resolve());
-    });
-    throw new Error('Sessão do Google expirada. Clique em Checar Gmail novamente para autenticar.');
-  }
-
-  if (!listRes.ok) {
-    const errData = await listRes.json().catch(() => ({}));
-    throw new Error(errData?.error?.message || `Erro ao consultar Gmail (${listRes.status})`);
-  }
-
-  const listData = await listRes.json();
-  const messages: { id: string }[] = listData?.messages || [];
-
-  if (messages.length === 0) {
-    return { found: false };
-  }
-
-  const detailedMessages = await Promise.all(
-    messages.map(async (msg) => {
-      const msgRes = await fetchWithTimeout(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
-      if (!msgRes.ok) return null;
-      return msgRes.json();
-    })
-  );
-
-  const parsedEvents: {
-    timestamp: number;
-    event: ProcessTimelineEvent;
-    suggestedStatus: GmailMatchResult['suggestedStatus'];
-  }[] = [];
-
-  for (const msgData of detailedMessages) {
-    if (!msgData) continue;
-    const headers: { name: string; value: string }[] = msgData?.payload?.headers || [];
-    const getHeader = (name: string) =>
-      headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
-
-    const subject = getHeader('Subject') || '(Sem assunto)';
-    const from = getHeader('From');
-    const rawDate = getHeader('Date');
-    const snippet = msgData?.snippet || '';
-
-    if (isGenericJobAlert(subject, from, snippet)) {
-      continue;
-    }
-
-    // Se a empresa foi informada, garante que o e-mail realmente menciona a empresa (ou domínio dela)
-    if (hasValidCompany) {
-      const combined = `${subject} ${from} ${snippet}`.toLowerCase();
-      const companyKeyword = isAtento ? 'atento' : lowerCompany;
-      if (!combined.includes(companyKeyword)) {
-        continue;
-      }
-    }
-
-    const { stage, suggestedStatus } = classifyEmailStage(subject, snippet);
-    const timestamp = Number(msgData?.internalDate) || new Date(rawDate).getTime() || 0;
-
-    parsedEvents.push({
-      timestamp,
-      suggestedStatus,
-      event: {
-        date: formatShortDate(rawDate),
-        stage,
-        subject,
-        from,
-        snippet,
-      },
-    });
-  }
-
-  if (parsedEvents.length === 0) {
-    return { found: false };
-  }
-
-  parsedEvents.sort((a, b) => a.timestamp - b.timestamp);
-
-  const timeline = parsedEvents.map((item) => item.event);
-  const latest = parsedEvents[parsedEvents.length - 1];
-
-  return {
-    found: true,
-    currentStage: latest.event.stage,
-    suggestedStatus: latest.suggestedStatus,
-    events: timeline,
-    subject: latest.event.subject,
-    from: latest.event.from,
-    date: latest.event.date,
-    snippet: latest.event.snippet,
-  };
-}
-export interface EmailJobOpportunity {
-  id: string;
-  title: string;
-  company: string;
-  source: string;
-  snippet: string;
-  date: string;
-  applyUrl: string;
-}
-
-function decodeBase64Url(data: string): string {
+function decodeBase64Url(data?: string): string {
+  if (!data) return '';
   try {
     const normalized = data.replace(/-/g, '+').replace(/_/g, '/');
     const binary = atob(normalized);
@@ -334,28 +64,100 @@ function decodeBase64Url(data: string): string {
   }
 }
 
-function extractBodyText(payload: any): string {
-  if (!payload) return '';
-  if (payload.body?.data) {
-    return decodeBase64Url(payload.body.data);
+function extractBody(part?: GmailMessagePart): string {
+  if (!part) return '';
+  let content = '';
+  if (part.body?.data) {
+    content += ' ' + decodeBase64Url(part.body.data);
   }
-  if (Array.isArray(payload.parts)) {
-    const htmlPart = payload.parts.find((p: any) => p.mimeType === 'text/html');
-    const textPart = payload.parts.find((p: any) => p.mimeType === 'text/plain');
-    if (htmlPart?.body?.data) return decodeBase64Url(htmlPart.body.data);
-    if (textPart?.body?.data) return decodeBase64Url(textPart.body.data);
-    for (const part of payload.parts) {
-      const nested = extractBodyText(part);
-      if (nested) return nested;
+  if (part.parts) {
+    for (const p of part.parts) {
+      content += ' ' + extractBody(p);
     }
   }
-  return '';
+  return content;
 }
 
-function extractBestApplyUrl(body: string, fallbackMessageId: string): string {
-  const emailUrl = `https://mail.google.com/mail/u/0/#inbox/${fallbackMessageId}`;
+function isRemoteJob(subject: string, bodyText: string): boolean {
+  const text = `${subject} ${bodyText}`.toLowerCase();
+  const remotePatterns = [
+    'remoto',
+    'remota',
+    'remote',
+    'home office',
+    'home-office',
+    '100% remoto',
+    'trabalho remoto',
+    'teletrabalho',
+    'anywhere',
+    'work from home',
+  ];
+  return remotePatterns.some((term) => text.includes(term));
+}
+
+function isGroupDigest(subject: string): boolean {
+  const lower = subject.toLowerCase();
+  return (
+    /\be\s+\d+\s+outras?\s+vagas?\b/i.test(subject) ||
+    /\+\s*\d+\s+novas?\s+vagas?\b/i.test(subject) ||
+    /\b,\s*[^,]+?\s+and\s+[^:]+:\s*candidatar-se\s+agora\b/i.test(subject) ||
+    lower.startsWith('novas vagas:') ||
+    lower.startsWith('seu novo alerta de vaga') ||
+    lower.includes('alerta está pronto') ||
+    lower.includes('ainda tem vagas disponíveis') ||
+    lower.includes('outras vagas em')
+  );
+}
+
+function decodeEmailText(raw: string): string {
+  return raw
+    .replace(/=\r?\n/g, '')
+    .replace(/=3D/gi, '=')
+    .replace(/&amp;/gi, '&')
+    .replace(/&#38;/gi, '&')
+    .replace(/&quot;/gi, '"');
+}
+
+function isSearchOrPartnerRedirectUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    /glassdoor\.[a-z.]+\/vaga\/.*-vagas-srch_/i.test(url) ||
+    /glassdoor\.[a-z.]+\/job-listing\/jv\.htm/i.test(url) ||
+    /glassdoor\.[a-z.]+\/partner\/joblisting\.htm/i.test(url) ||
+    lower.includes('/jobs/search') ||
+    lower.includes('/jobs/collections') ||
+    lower.includes('vagas-de-') ||
+    lower.includes('/busca/')
+  );
+}
+
+function isDirectJobUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  if (isSearchOrPartnerRedirectUrl(url)) return false;
+
+  return [
+    'linkedin.com/jobs/view/',
+    'linkedin.com/comm/jobs/view/',
+    'gupy.io/job/',
+    '.gupy.io/jobs/',
+    'indeed.com/viewjob',
+    'indeed.com/rc/clk',
+    'catho.com.br/vagas/',
+    'infojobs.com.br/vaga-de-',
+    'vagas.com.br/vagas/v',
+    'solides.com.br/vaga/',
+    'trampos.co/oportunidades/',
+    'lever.co/',
+    'greenhouse.io/',
+    'glassdoor.com/job-listing/',
+    'glassdoor.com.br/job-listing/',
+  ].some((pattern) => lower.includes(pattern));
+}
+
+function extractDirectJobUrl(body: string): string | null {
+  const decoded = decodeEmailText(body);
   const urlRegex = /https?:\/\/[^\s"'<>)\]]+/gi;
-  const matches = body.match(urlRegex) || [];
+  const matches = decoded.match(urlRegex) || [];
 
   const ignored = [
     'unsubscribe',
@@ -389,70 +191,128 @@ function extractBestApplyUrl(body: string, fallbackMessageId: string): string {
     '.webp',
     '.svg',
     '.ico',
-    '/jobs/search',
-    '/jobs/collections',
   ];
 
-  const preferred = [
-    'linkedin.com/jobs/view',
-    'linkedin.com/comm/jobs/view',
-    'gupy.io/job',
-    '.gupy.io/jobs',
-    'indeed.com/viewjob',
-    'indeed.com/rc/clk',
-    'glassdoor.com',
-    'glassdoor.com.br',
-    'infojobs.com.br/vaga',
-    'infojobs.com.br',
-    'catho.com.br/vagas',
-    'vagas.com.br/vagas',
-    'solides.com.br',
-    'trampos.co',
-    'inhire.app',
-    'lever.co',
-    'greenhouse.io',
-  ];
-
-  const cleanMatches = matches
-    .map((u) => u.replace(/[.,;]+$/, ''))
-    .filter((u) => {
-      const lower = u.toLowerCase();
-      return !ignored.some((bad) => lower.includes(bad));
-    });
-
-  for (const pref of preferred) {
-    const found = cleanMatches.find((u) => u.toLowerCase().includes(pref));
-    if (found) return found;
+  for (const rawUrl of matches) {
+    const cleaned = rawUrl.replace(/[.,;]+$/, '');
+    const lower = cleaned.toLowerCase();
+    if (ignored.some((bad) => lower.includes(bad))) continue;
+    if (isDirectJobUrl(cleaned)) return cleaned;
   }
 
-  return emailUrl;
+  return null;
+}
+function extractBestApplyUrl(body: string, fallbackMessageId: string): string {
+  const emailUrl = `https://mail.google.com/mail/u/0/#inbox/${fallbackMessageId}`;
+  return extractDirectJobUrl(body) || emailUrl;
 }
 
-function guessSourceFromSender(from: string): string {
-  const f = from.toLowerCase();
-  if (f.includes('linkedin')) return 'LinkedIn';
-  if (f.includes('gupy')) return 'Gupy';
-  if (f.includes('indeed')) return 'Indeed';
-  if (f.includes('glassdoor')) return 'Glassdoor';
-  if (f.includes('catho')) return 'Catho';
-  if (f.includes('infojobs')) return 'InfoJobs';
-  if (f.includes('vagas.com')) return 'Vagas.com';
-  return 'E-mail';
+function normalizeText(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
 }
 
-function cleanSubjectToTitle(subject: string): string {
-  return subject
-    .replace(/^(re:|fwd:|enc:|alerta de vaga[s]?:|nova[s]? vaga[s]?:)\s*/i, '')
-    .trim();
-}
+function calculateProfileMatch(
+  jobText: string,
+  profileText: string,
+  jobTitle: string = ''
+): { score: number; matchedKeywords: string[] } {
+  const normalizedJob = normalizeText(jobText);
+  const normalizedTitle = normalizeText(jobTitle);
+  const normalizedProfile = normalizeText(profileText);
 
-export async function fetchJobAlertsFromGmail(
-  accessToken: string,
-  maxResults = 12
-): Promise<EmailJobOpportunity[]> {
-  if (!accessToken.trim()) {
-    throw new Error('Informe o token de acesso do Gmail para buscar os alertas de vagas.');
+  const stopWords = new Set([
+    'para', 'como', 'mais', 'com', 'sem', 'por', 'que', 'dos', 'das', 'uma',
+    'uns', 'umas', 'sua', 'seu', 'suas', 'seus', 'sobre', 'entre', 'apos',
+    'antes', 'durante', 'anos', 'meses', 'experiencia', 'profissional',
+    'trabalho', 'vaga', 'vagas', 'remoto', 'remota', 'home', 'office',
+    'empresa', 'brasil', 'teresina', 'piaui', 'perfil', 'curriculo', 'email',
+    'junior', 'pleno', 'senior', 'nivel', 'area',
+  ]);
+
+  const tokens = Array.from(
+    new Set(
+      normalizedProfile
+        .split(/[^a-z0-9+#.-]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 4 && !stopWords.has(t))
+    )
+  );
+
+  if (tokens.length === 0) {
+    return { score: 0, matchedKeywords: [] };
   }
+
+  let weightedMatches = 0;
+  const matched: string[] = [];
+
+  for (const token of tokens) {
+    if (normalizedTitle.includes(token)) {
+      weightedMatches += 3;
+      matched.push(token);
+    } else if (normalizedJob.includes(token)) {
+      weightedMatches += 1;
+      matched.push(token);
+    }
+  }
+
+  // Base realista para triagem de e-mails curtos (evita tanto 100% inflado quanto 40% injusto)
+  const rawScore = Math.round((weightedMatches / 10) * 100);
+  const score = Math.min(90, Math.max(0, rawScore));
+
+  return {
+    score,
+    matchedKeywords: matched.slice(0, 6),
+  };
+}
+
+function getProfileTextFromStorage(): Promise<string> {
+  return new Promise((resolve) => {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      chrome.storage.local.get(null, (items) => {
+        const parts: string[] = [];
+        const walk = (val: unknown) => {
+          if (typeof val === 'string') {
+            parts.push(val);
+          } else if (Array.isArray(val)) {
+            val.forEach(walk);
+          } else if (val && typeof val === 'object') {
+            Object.values(val as Record<string, unknown>).forEach(walk);
+          }
+        };
+        // Prioriza chaves comuns de perfil/currículo mestre
+        for (const [key, val] of Object.entries(items || {})) {
+          if (/profile|perfil|resume|curriculo|cv|skills|cargo|role|target/i.test(key)) {
+            walk(val);
+          }
+        }
+        resolve(parts.join(' '));
+      });
+    } else {
+      resolve('');
+    }
+  });
+}
+
+function parseSource(from: string): string {
+  const lower = from.toLowerCase();
+  if (lower.includes('glassdoor')) return 'Glassdoor';
+  if (lower.includes('infojobs')) return 'Infojobs';
+  if (lower.includes('linkedin')) return 'LinkedIn';
+  if (lower.includes('gupy')) return 'Gupy';
+  if (lower.includes('indeed')) return 'Indeed';
+  if (lower.includes('catho')) return 'Catho';
+  if (lower.includes('vagas.com')) return 'Vagas.com';
+  return from.split('<')[0].trim() || 'E-mail';
+}
+
+export async function fetchRecommendedJobsFromGmail(
+  token: string,
+  customProfileText?: string
+): Promise<RecommendedJob[]> {
+  const profileText = customProfileText?.trim() || (await getProfileTextFromStorage());
 
   const query = [
     'newer_than:1d',
@@ -464,88 +324,139 @@ export async function fetchJobAlertsFromGmail(
 
   console.log('[LS VITAE] Query enviada ao Gmail:', query);
 
-  const listRes = await fetch(
-    `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    }
-  );
+  const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=30&q=${encodeURIComponent(query)}`;
+  const listRes = await fetch(listUrl, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
 
   if (!listRes.ok) {
-    throw new Error(`Erro ao consultar Gmail (${listRes.status}). Verifique se o token OAuth ainda é válido.`);
+    throw new Error(`Erro Gmail API (${listRes.status}): ${await listRes.text()}`);
   }
 
   const listData = await listRes.json();
-  console.log(
-    '[LS VITAE] Total de mensagens retornadas pela API:',
-    listData.messages?.length ?? 0,
-    listData
-  );
   const messages: Array<{ id: string }> = listData.messages || [];
+  console.log('[LS VITAE] Total de mensagens (24h):', messages.length);
 
-  const opportunities: EmailJobOpportunity[] = [];
+  const results: RecommendedJob[] = [];
+  const dismissed = await getDismissedJobs();
+  const dismissedIds = new Set(dismissed.map((job) => job.id));
+  const dismissedKeys = new Set(dismissed.map((job) => job.key));
 
   for (const msg of messages) {
-    const detailRes = await fetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=full`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      }
-    );
-
-    if (!detailRes.ok) {
-      const motivoDescarte = `Falha ao carregar detalhes (${detailRes.status})`;
-      console.log(
-        `[LS VITAE] ${motivoDescarte} | FROM:  | SUBJECT:  | URL: (nenhuma)`
-      );
-      continue;
-    }
-    const msgData = await detailRes.json();
-
-    const headers: Array<{ name: string; value: string }> = msgData?.payload?.headers || [];
-    const getHeader = (name: string) =>
-      headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
-
-    const subject = getHeader('Subject') || 'Oportunidade encontrada';
-    const lowerSubject = subject.toLowerCase();
-    const isGroupDigest =
-      /\be\s+\d+\s+outras?\s+vagas?\b/i.test(subject) ||
-      /\+\s*\d+\s+novas?\s+vagas?\b/i.test(subject) ||
-      lowerSubject.startsWith('novas vagas:') ||
-      lowerSubject.includes('ainda tem vagas disponíveis');
-
-    if (isGroupDigest) {
-      console.log(`[LS VITAE] Ignorado (grupo de vagas) | SUBJECT: ${subject}`);
+    if (dismissedIds.has(msg.id)) {
+      console.log(`[LS VITAE] Ignorado (já vista/candidatada): ${msg.id}`);
       continue;
     }
 
-    const from = getHeader('From') || '';
-    const rawDate = getHeader('Date') || '';
-    const snippet = (msgData?.snippet || '').trim();
-    const body = extractBodyText(msgData?.payload) || snippet;
+    const detailUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=full`;
+    const detailRes = await fetch(detailUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!detailRes.ok) continue;
 
-    const extractedUrl = extractBestApplyUrl(body, msg.id);
+    const detail = await detailRes.json();
+    const headers: GmailHeader[] = detail.payload?.headers || [];
+    const from = getHeader(headers, 'From');
+    const subject = getHeader(headers, 'Subject');
+    const title = subject || 'Vaga sem título';
+    const company = parseSource(from);
+    const jobKey = buildJobKey({ title, company });
+    if (dismissedKeys.has(jobKey)) {
+      console.log(`[LS VITAE] Ignorado (vaga duplicada já marcada): ${subject}`);
+      continue;
+    }
+
+    const dateRaw = getHeader(headers, 'Date');
+    const snippet: string = detail.snippet || '';
+    const bodyRaw = extractBody(detail.payload);
+    const bodyClean = bodyRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+
+    if (isGroupDigest(subject)) {
+      console.log(`[LS VITAE] Ignorado (grupo): ${subject}`);
+      continue;
+    }
+
+    const remote = isRemoteJob(subject, `${snippet} ${bodyClean}`);
+    if (!remote) {
+      console.log(`[LS VITAE] Ignorado (não remota): ${subject}`);
+      continue;
+    }
+
+    const applyUrl = extractBestApplyUrl(bodyRaw, msg.id);
     const emailUrl = `https://mail.google.com/mail/u/0/#inbox/${msg.id}`;
-    const motivoDescarte = extractedUrl === emailUrl ? 'Sem link de vaga; usando e-mail' : 'OK';
-    console.log(
-      `[LS VITAE] ${motivoDescarte} | FROM: ${from} | SUBJECT: ${subject} | URL: ${extractedUrl || '(nenhuma)'}`
+
+    const { score, matchedKeywords } = calculateProfileMatch(
+      `${subject} ${snippet} ${bodyClean}`,
+      profileText,
+      subject
     );
 
-    const source = guessSourceFromSender(from);
-    const companyMatch = from.match(/^([^<]+)</);
-    const company = companyMatch ? companyMatch[1].replace(/"/g, '').trim() : source;
-
-    opportunities.push({
+    results.push({
       id: msg.id,
-      title: cleanSubjectToTitle(subject),
+      title,
       company,
-      source,
+      source: company,
+      date: dateRaw
+        ? new Date(dateRaw).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: '2-digit' })
+        : '',
       snippet,
-      date: formatShortDate(rawDate),
-      applyUrl: extractedUrl,
+      url: applyUrl,
+      emailUrl,
+      matchScore: score,
+      matchedKeywords,
+      isRemote: true,
     });
   }
 
-  return opportunities;
+  // Ordena da maior adequação (%) para a menor
+  return results.sort((a, b) => b.matchScore - a.matchScore);
+}
+const DISMISSED_JOBS_KEY = 'ls_vitae_dismissed_jobs';
+
+export interface DismissedJobEntry {
+  id: string;
+  key: string; // título + empresa normalizados
+  status: 'viewed' | 'applied';
+  timestamp: string;
 }
 
+export function buildJobKey(job: Pick<RecommendedJob, 'title' | 'company'>): string {
+  return normalizeText(`${job.title}::${job.company}`).replace(/\s+/g, ' ').trim();
+}
+
+export async function getDismissedJobs(): Promise<DismissedJobEntry[]> {
+  return new Promise((resolve) => {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      chrome.storage.local.get([DISMISSED_JOBS_KEY], (result) => {
+        resolve(Array.isArray(result[DISMISSED_JOBS_KEY]) ? result[DISMISSED_JOBS_KEY] : []);
+      });
+    } else {
+      resolve([]);
+    }
+  });
+}
+
+export async function markJobAsDismissed(
+  job: Pick<RecommendedJob, 'id' | 'title' | 'company'>,
+  status: 'viewed' | 'applied' = 'applied'
+): Promise<void> {
+  const current = await getDismissedJobs();
+  const key = buildJobKey(job);
+
+  if (current.some((entry) => entry.id === job.id || entry.key === key)) {
+    return;
+  }
+
+  const updated: DismissedJobEntry[] = [
+    ...current,
+    { id: job.id, key, status, timestamp: new Date().toISOString() },
+  ];
+
+  return new Promise((resolve) => {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      chrome.storage.local.set({ [DISMISSED_JOBS_KEY]: updated }, () => resolve());
+    } else {
+      resolve();
+    }
+  });
+}
